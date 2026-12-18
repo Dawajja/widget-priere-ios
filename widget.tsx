@@ -899,7 +899,7 @@ function Astre({ look, bg }: any) {
     circ(R, look.col, 0.72 + 0.28 * v),
   ]
   if (look.night) parts.push(circ(0.83 * R, bg, 1, 0.48 * R, -0.37 * R))
-  return <ZStack frame={{ width: LG_BOX, height: LG_BOX }} alignment="topLeading">{parts}</ZStack>
+  return <ZStack frame={{ width: LG_BOX, height: LG_BOX, alignment: "topLeading" }} alignment="topLeading">{parts}</ZStack>
 }
 
 // Libellé d'une prière : nom (12 pt) et heure, posés à l'extérieur ; x, y = coin du texte selon l'ancrage
@@ -1027,7 +1027,7 @@ function Orbit({ s, t, until }: any) {
   // durée du jour
   kids.push(<Text font={12} foregroundStyle={DIM} lineLimit={1} frame={{ width: Wd, alignment: "center" }} offset={{ x: 0, y: hz - 20 }}>
     {`${Math.floor(day / 60)} h ${String(Math.round(day % 60)).padStart(2, "0")} de jour`}</Text>)
-  return <ZStack frame={{ width: Wd, height: Ho }} alignment="topLeading">{kids}</ZStack>
+  return <ZStack frame={{ width: Wd, height: Ho, alignment: "topLeading" }} alignment="topLeading">{kids}</ZStack>
 }
 
 // Le grand widget tel qu'il est au moment t
@@ -1096,7 +1096,7 @@ function lgSun(ticks: any[]) {
     let layer: any = <Astre look={tk.look} bg={lgBg(skyName(tk.s), yFrac)} />
     if (ticks[i + 1]) layer = <Hide at={ticks[i + 1].at} w={LG_BOX} h={LG_BOX} layers={LG_MASK}>{layer}</Hide>
     if (i > 0) layer = <Reveal at={tk.at} w={LG_BOX} h={LG_BOX} bg={undefined} layers={LG_MASK}>{layer}</Reveal>
-    return <ZStack frame={{ width: LG_BOX, height: LG_BOX }} offset={{ x: ox + tk.x - LG_BOX / 2, y: oy + tk.y - LG_BOX / 2 }}>{layer}</ZStack>
+    return <ZStack frame={{ width: LG_BOX, height: LG_BOX, alignment: "topLeading" }} offset={{ x: ox + tk.x - LG_BOX / 2, y: oy + tk.y - LG_BOX / 2 }}>{layer}</ZStack>
   })
 }
 
@@ -1207,7 +1207,7 @@ export function widgetPreview(family: string, size: { width: number, height: num
     const tk = lgTicks(data, time)[0]
     return <ZStack frame={size} background={sky(s)} alignment="topLeading" clipShape={{ type: "rect", cornerRadius: 22, style: "continuous" }}>
       {LargeBody({ s, t: time, until: time.getTime() + LG_HORIZON })}
-      <ZStack frame={size} alignment="topLeading">{lgSun([tk])}</ZStack>
+      <ZStack frame={{ ...size, alignment: "topLeading" }} alignment="topLeading">{lgSun([tk])}</ZStack>
     </ZStack>
   }
   const body = family === "systemSmall" ? SmallBody({ s, t: time }) : MediumBody({ s, t: time })
@@ -1267,7 +1267,7 @@ function run() {
       steps.forEach((st: any, k: number) => { st.until = Math.min(steps[k + 1] ? steps[k + 1].at : Infinity, st.t.getTime() + LG_HORIZON) })
       ticks = lgTicks(data, now)
     }
-    const sunLayer = f === "systemLarge" ? <ZStack frame={SIZE} alignment="topLeading">{lgSun(ticks)}</ZStack> : null
+    const sunLayer = f === "systemLarge" ? <ZStack frame={{ ...SIZE, alignment: "topLeading" }} alignment="topLeading">{lgSun(ticks)}</ZStack> : null
     const view = f === "accessoryInline" ? <InlineView s={s} />
       : f === "accessoryRectangular" ? <Stacked steps={steps} Body={RectBody} lock />
       : f === "accessoryCircular" ? <Stacked steps={steps} Body={CircleBody} lock />
