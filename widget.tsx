@@ -1,6 +1,6 @@
 // ═════════════════════════════════════════════════════════════════
 //  HORAIRES DE PRIÈRE — widget pour l'app Scripting (version 1.0 iOS — 15 novembre 2026)
-//  Petit et moyen widget, et sur l'écran verrouillé : la ligne à côté de la date, le rond et le rectangle.
+//  Petit, moyen et grand widget (l'orbite : le soleil et la lune sur un ovale), et sur l'écran verrouillé : la ligne à côté de la date, le rond et le rectangle.
 //  Minuteur qui s'arrête à zéro, frise qui avance en direct, et tout le widget
 //  qui change pile à l'heure de chaque prière et du Chourouk, sans attendre iOS.
 //  « Maintenant » pendant 5 min après Duhr, Asr, Maghrib et Isha ; à Fajr, compte à rebours
@@ -220,6 +220,9 @@ const GRACE_MIN = 5
 const MARK_POS = 0.27
 
 // État du widget au moment « now ». withGrace = false pour l'écran verrouillé (inchangé)
+// Grand widget : à Fajr aussi, la lune se pose sur son point avec l'anneau pendant GRACE_MIN minutes (comme à Isha).
+// Les autres widgets gardent le compte à rebours du Chourouk.
+let LG_FAJR = false
 function schedule(data: any, now: Date, withGrace: boolean) {
   const today = timesFor(data, now)
   const list = today.prayers.map((t: string, i: number) => ({ name: PRAYERS[i], time: t, date: at(now, t) }))
@@ -251,8 +254,11 @@ function schedule(data: any, now: Date, withGrace: boolean) {
       header = { name: list[g].name, date: list[g].date, from: list[g - 1].date, now: true }
     }
   }
+  // grand widget : les premières minutes après Fajr
+  const fajrNow = LG_FAJR && withGrace && grace === null && dawn && now.getTime() < list[0].date.getTime() + GRACE_MIN * 60000
   // prochain changement d'affichage
-  const change = grace !== null ? new Date(list[grace].date.getTime() + GRACE_MIN * 60000) : header.date
+  const change = grace !== null ? new Date(list[grace].date.getTime() + GRACE_MIN * 60000)
+    : fajrNow ? new Date(list[0].date.getTime() + GRACE_MIN * 60000) : header.date
   // Jumu'a : celles des réglages ou du Paramètre (« aucun » = rien de saisi) ; sinon celles de la mosquée
   // après Isha, la liste montre la journée de DEMAIN : ses horaires, et Jumu'a seulement si demain est vendredi
   const shown = tomorrow ? addDays(now, 1) : now
@@ -262,7 +268,7 @@ function schedule(data: any, now: Date, withGrace: boolean) {
   const jumuas = shown.getDay() !== 5 ? null
     : MANUAL_JUMUA.length ? MANUAL_JUMUA
     : DEFAULT_JUMUA[sourceKey(MOSQUE)] || (data.jumua && data.jumua.length ? data.jumua : null)
-  return { list: days, next, tomorrow, dawn, grace, header, change, shuruq, sunrise, jumuas }
+  return { list: days, next, tomorrow, dawn, grace, fajrNow, header, change, shuruq, sunrise, jumuas }
 }
 
 // ───────────── Éléments ─────────────
@@ -381,20 +387,20 @@ function stencil(at: number, w: number, h: number, hide = false) {
 }
 
 // Inverse de Reveal : visible jusqu'à « at », puis effacé (pochoir qui se vide au lieu de se remplir)
-function Hide({ at, w, h, children }: any) {
+function Hide({ at, w, h, children, layers = MASK_LAYERS }: any) {
   let layer = <ZStack frame={{ width: w, height: h }}>{children}</ZStack>
-  for (let k = 0; k < MASK_LAYERS; k++) {
+  for (let k = 0; k < layers; k++) {
     layer = <ZStack frame={{ width: w, height: h }} mask={stencil(at, w, h, true)}>{layer}</ZStack>
   }
   return layer
 }
 
-function Reveal({ at, w, h, bg, children }: any) {
+function Reveal({ at, w, h, bg, children, layers = MASK_LAYERS }: any) {
   // Les versions à venir sont masquées pour VoiceOver : il ne lit que la version actuelle.
   // Fond plein obligatoire : chaque version doit cacher entièrement celle d'en dessous
   // (avec widgetBackground, le fond restait transparent et les deux versions se superposaient)
   let layer = <ZStack frame={{ width: w, height: h }} background={bg} {...A11Y_HIDDEN}>{children}</ZStack>
-  for (let k = 0; k < MASK_LAYERS; k++) {
+  for (let k = 0; k < layers; k++) {
     layer = <ZStack frame={{ width: w, height: h }} mask={stencil(at, w, h)}>{layer}</ZStack>
   }
   return layer
@@ -773,6 +779,327 @@ function CircleBody({ s }: any) {
   </ZStack>
 }
 
+// ───────────── Grand widget : l'orbite ─────────────
+// Le jour sur l'arc du haut (du Chourouk à Maghrib), la nuit sur l'arc du bas ; chaque prière a son point,
+// son trait de repère et son libellé à l'extérieur de l'ovale. Même mécanique que le petit et le moyen :
+//  • le trait parcouru avance en direct : l'arc est découpé en morceaux, chacun est une barre d'iOS
+//    (LiveBar) entre ses deux heures, sans rafraîchissement ;
+//  • le widget change pile à l'heure (versions empilées, Reveal) ;
+//  • le soleil et la lune avancent par petits pas : une image par pas, révélée puis effacée pile à l'heure
+//    (même pochoir que les versions). Un pas toutes les LG_TICK_MIN minutes, sur LG_TICKS pas d'avance.
+// Si iOS refuse de dessiner le widget (trop lourd), baisser LG_TICKS (6 → 3) ou LG_J (12 → 8).
+const LG_W = 332, LG_H = 282          // repère de la maquette (ovale de x = 20 à 312, horizon à y = 156)
+const LG_HZ = 156, LG_CU = -44, LG_CL = 356
+const LG_J = 12                       // morceaux animés par iOS, par arc
+const LG_RAIL = 26                    // petits morceaux fixes du rail, par arc
+const LG_TICK_MIN = 15                // pas du soleil et de la lune, en minutes
+const LG_TICKS = 5                    // nombre de pas préparés d'avance (1 = le soleil ne bouge qu'aux prières)
+const LG_MASK = 3                     // épaisseur du pochoir des pas du soleil (6 pour les versions entières)
+const LG_STEPS = 2                    // versions empilées du grand widget (actuelle + suivante)
+const LG_HORIZON = 3 * 3600000        // au-delà, les morceaux à venir attendent le prochain rafraîchissement
+const LG_BOX = 60                     // case d'un pas du soleil
+const LG_FI_MIN = 0.11, LG_FI_MAX = 0.22, LG_FI_REF = 77   // écart Maghrib → Isha : part de l'arc de nuit (min, max), pour 77 min
+const LG_FF_SHARE = 0.11              // écart Fajr → Chourouk : part de l'arc de nuit, toute l'année
+const LG_GAP = 14                     // distance minimale soleil ↔ point d'une prière (pt)
+
+const minOf = (d: Date) => d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60
+const startOfDay = (ms: number) => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime() }
+
+// Courbes de l'ovale en points (x, y, longueur cumulée), pour placer un instant par sa distance le long de l'arc
+function lgCurve(x0: number, y0: number, cx: number, cy: number, x1: number, y1: number) {
+  const pts: any[] = []
+  let L = 0
+  const N = 160
+  for (let i = 0; i <= N; i++) {
+    const t = i / N, u = 1 - t
+    const x = u * u * x0 + 2 * u * t * cx + t * t * x1, y = u * u * y0 + 2 * u * t * cy + t * t * y1
+    if (i > 0) L += Math.hypot(x - pts[i - 1].x, y - pts[i - 1].y)
+    pts.push({ x, y, l: L })
+  }
+  return { pts, L }
+}
+function lgAt(c: any, f: number) {
+  const d = Math.max(0, Math.min(1, f)) * c.L
+  let lo = 0, hi = c.pts.length - 1
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (c.pts[m].l < d) lo = m; else hi = m }
+  const a = c.pts[lo], b = c.pts[hi], w = b.l > a.l ? (d - a.l) / (b.l - a.l) : 0
+  return { x: a.x + (b.x - a.x) * w, y: a.y + (b.y - a.y) * w }
+}
+
+// Géométrie du grand widget pour un état donné : positions (en pt, dans la zone sous l'en-tête) de chaque instant
+function lgGeo(s: any) {
+  const Wd = SIZE.width - 2 * MARGIN
+  const availH = SIZE.height - HEADER_H - 2 * MARGIN
+  const k = Math.min(Wd / LG_W, availH / LG_H)
+  const ox = (Wd - LG_W * k) / 2
+  const SS = minOf(s.list[3].date)
+  const SR = s.sunrise ? minOf(s.sunrise) : minOf(s.list[0].date) + 80
+  const day = SS - SR, night = 1440 - day
+  const up = lgCurve(20, LG_HZ, 166, LG_CU, 312, LG_HZ), lw = lgCurve(312, LG_HZ, 166, LG_CL, 20, LG_HZ)
+  const P = (p: any) => ({ x: ox + p.x * k, y: p.y * k })
+  // Arc de nuit étiré : Maghrib → Isha et Fajr → Chourouk prennent plus de place que leur durée réelle, pour que la
+  // lune s'y voie circuler. Fajr → Chourouk : toujours 11 % de l'arc. Maghrib → Isha : 11 % au minimum, plus quand
+  // l'écart est plus long (été), 22 % au plus. Le reste de la nuit (Isha → Fajr) prend ce qui reste.
+  const a = (((minOf(s.list[4].date) - SS) % 1440) + 1440) % 1440
+  const b = (((minOf(s.list[0].date) - SS) % 1440) + 1440) % 1440
+  const FI = Math.min(LG_FI_MAX, Math.max(LG_FI_MIN, LG_FI_MIN * a / LG_FI_REF)), FF = 1 - LG_FF_SHARE
+  const nf = (u: number) => u <= a ? FI * u / a : u <= b ? FI + (FF - FI) * (u - a) / (b - a) : FF + (1 - FF) * (u - b) / (night - b)
+  const pos = (m: number) => {
+    m = ((m % 1440) + 1440) % 1440
+    if (m >= SR && m <= SS) return P(lgAt(up, (m - SR) / day))
+    return P(lgAt(lw, nf(((((m - SS) % 1440) + 1440) % 1440))))
+  }
+  return { Wd, Ho: availH, k, ox, SR, SS, day, night, up, lw, P, pos, a, b, FI, FF }
+}
+
+// Lumière du soleil ou de la lune à l'instant m : v (0 à 1) selon la hauteur ; couleur du soleil du matin au midi
+function lgLook(m: number, SR: number, SS: number) {
+  const day = SS - SR, night = 1440 - day
+  m = ((m % 1440) + 1440) % 1440
+  const al = m >= SR && m <= SS ? Math.sin(Math.PI * (m - SR) / day)
+    : -0.45 * Math.sin(Math.PI * ((((m - SS) % 1440) + 1440) % 1440) / night)
+  const isNight = al < 0
+  const v = Math.pow(Math.max(0, Math.min(1, isNight ? -al / 0.45 : al)), 0.55)
+  const lo = [255, 128, 64], hi = [255, 230, 110]
+  const c = [0, 1, 2].map(i => Math.round(lo[i] + (hi[i] - lo[i]) * v))
+  return { night: isNight, v, col: isNight ? (SKY_STYLE ? "#F1F3FF" : "systemIndigo") : `rgb(${c[0]},${c[1]},${c[2]})` }
+}
+
+// Couleur du fond à la hauteur y (pour « défoncer » le rail autour du soleil) : plein, ou dégradé du ciel
+function lgBg(skyN: string, yFrac: number) {
+  if (GLASS) return "rgba(0,0,0,0)"
+  if (!SKY_STYLE) return "systemBackground"
+  const [a, b] = SKIES[skyN] || SKIES.nuit
+  const f = Math.max(0, Math.min(1, yFrac))
+  const mix = (i: number) => Math.round(parseInt(a.substr(1 + 2 * i, 2), 16) * (1 - f) + parseInt(b.substr(1 + 2 * i, 2), 16) * f)
+  return `rgb(${mix(0)},${mix(1)},${mix(2)})`
+}
+
+// Morceau de trait entre deux points : capsule tournée, posée par son centre
+function lgSeg(a: any, b: any, th: number, fill: any, extra = 0) {
+  const len = Math.hypot(b.x - a.x, b.y - a.y) + extra
+  const deg = Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI
+  // case posée par son centre, dans laquelle la capsule pivote (même montage que les rayons des icônes)
+  return <ZStack frame={{ width: len, height: th }} offset={{ x: (a.x + b.x) / 2 - len / 2, y: (a.y + b.y) / 2 - th / 2 }}>
+    <Rectangle fill={fill} frame={{ width: len, height: th }} clipShape="capsule" rotationEffect={deg} />
+  </ZStack>
+}
+
+// Soleil ou lune : défoncé dans le rail, halo, disque (la lune : croissant, creusé dans la couleur du fond)
+function Astre({ look, bg }: any) {
+  const v = look.v, c = LG_BOX / 2
+  const halo = 15 + 9 * v
+  const circ = (r: number, fill: any, op = 1, dx = 0, dy = 0) =>
+    <Circle fill={fill} opacity={op} frame={{ width: 2 * r, height: 2 * r }} offset={{ x: c - r + dx, y: c - r + dy }} />
+  const R = look.night ? 6.8 + 1.8 * v : 6.2 + 1.8 * v
+  const parts: any[] = [
+    circ(R + 3.2, bg),
+    circ(halo, look.col, 0.1 + 0.16 * v),
+    circ(halo * 0.62, look.col, 0.12 + 0.22 * v),
+    circ(R, look.col, 0.72 + 0.28 * v),
+  ]
+  if (look.night) parts.push(circ(0.83 * R, bg, 1, 0.48 * R, -0.37 * R))
+  return <ZStack frame={{ width: LG_BOX, height: LG_BOX }} alignment="topLeading">{parts}</ZStack>
+}
+
+// Libellé d'une prière : nom (12 pt) et heure, posés à l'extérieur ; x, y = coin du texte selon l'ancrage
+const LG_LW = 66
+function lgLabel(x: number, y: number, anchor: string, name: string, time: string, q: string) {
+  const isN = q === "cur"
+  const al = anchor === "start" ? "leading" : anchor === "end" ? "trailing" : "center"
+  const x0 = anchor === "start" ? x : anchor === "end" ? x - LG_LW : x - LG_LW / 2
+  return <VStack spacing={0} alignment={al} frame={{ width: LG_LW, height: 30, alignment: "top" }} offset={{ x: x0, y }}>
+    <Text font={12} fontWeight={isN ? "semibold" : "regular"} foregroundStyle={isN ? GREEN : DIM} lineLimit={1} fixedSize>{name}</Text>
+    <Text font={13} fontWeight={isN ? "semibold" : "regular"} monospacedDigit foregroundStyle={isN ? GREEN : q === "past" ? PAST : WHITE} lineLimit={1} fixedSize>{time}</Text>
+  </VStack>
+}
+
+// L'ovale à un instant t : rail, trait parcouru (en direct), points, libellés avec leurs traits de repère
+function Orbit({ s, t, until }: any) {
+  const g = lgGeo(s)
+  const { Wd, Ho, k, SR, SS, day, night, up, lw, P, pos } = g
+  const tm = minOf(t), tms = t.getTime()
+  const TH = 3
+  const kids: any[] = []
+  // rail
+  const rail = SKY_STYLE ? SKY_TRACK : GLASS ? GLASS_TRACK : "systemGray4"
+  for (const c of [up, lw]) {
+    for (let j = 0; j < LG_RAIL; j++) kids.push(lgSeg(P(lgAt(c, j / LG_RAIL)), P(lgAt(c, (j + 1) / LG_RAIL)), TH, rail, 1.5))
+  }
+  // trait parcouru : jour (Chourouk → Maghrib), puis Maghrib → Isha (gardé 5 min après Isha, tant que la lune est
+  // dessus), puis Fajr → Chourouk. Entre Isha et Fajr, pas de trait. Après Isha + 5 min : plus rien jusqu'à Fajr.
+  let L0 = startOfDay(tms) + SR * 60000
+  if (tm < SR) L0 -= 86400000
+  const ishaEnd = L0 + (day + g.a + GRACE_MIN) * 60000
+  const pieces: any[] = []
+  const add = (c: any, fa: number, fb: number, t0: number, t1: number) => {
+    for (let j = 0; j < LG_J; j++) {
+      const u0 = j / LG_J, u1 = (j + 1) / LG_J
+      pieces.push({ c, f0: fa + (fb - fa) * u0, f1: fa + (fb - fa) * u1, from: t0 + (t1 - t0) * u0, to: t0 + (t1 - t0) * u1 })
+    }
+  }
+  if (!s.tomorrow) {
+    for (let loop = 0; loop < 2; loop++) {
+      const o = L0 + loop * 86400000
+      if (!(loop === 0 && tm < SR)) add(up, 0, 1, o, o + day * 60000)              // jour
+      if (loop === 0) {
+        if (tms < ishaEnd) add(lw, 0, g.FI, o + day * 60000, o + (day + g.a) * 60000)   // Maghrib → Isha
+        add(lw, g.FF, 1, o + (day + g.b) * 60000, o + 1440 * 60000)                     // Fajr → Chourouk
+      }
+    }
+  }
+  // du plus tard au plus tôt : le trait déjà parcouru recouvre les bouts arrondis du morceau suivant
+  for (let i = pieces.length - 1; i >= 0; i--) {
+    const p = pieces[i]
+    const A = P(lgAt(p.c, p.f0)), B = P(lgAt(p.c, p.f1))
+    if (p.to <= tms) { kids.push(lgSeg(A, B, TH, GREEN, 1.5)); continue }
+    if (p.from >= until) continue
+    const len = Math.hypot(B.x - A.x, B.y - A.y) + 4
+    const deg = Math.atan2(B.y - A.y, B.x - A.x) * 180 / Math.PI
+    kids.push(<ZStack frame={{ width: len, height: TH }} offset={{ x: (A.x + B.x) / 2 - len / 2, y: (A.y + B.y) / 2 - TH / 2 }}>
+      <ZStack frame={{ width: len, height: TH }} rotationEffect={deg}>
+        <LiveBar thick={TH} at={(p.from + p.to) / 2} from={p.from} to={p.to} tint={GREEN} width={len} />
+      </ZStack>
+    </ZStack>)
+  }
+  // points et libellés
+  const st = (i: number) => prayerState(s, i, t)
+  const hz = LG_HZ * k
+  const dotAt = (p: any, i: number) => {
+    const q = st(i)
+    if (s.grace === i || (i === 0 && s.fajrNow)) return null
+    return <ZStack frame={{ width: 14, height: 14 }} offset={{ x: p.x - 7, y: p.y - 7 }}>
+      <FriseDot s={s} i={i} q={q} next={6} size={7.5} />
+    </ZStack>
+  }
+  // Chourouk (pointe de gauche) : repère orange à l'aube, point passé ou à venir ensuite
+  const tipL = P({ x: 20, y: LG_HZ }), tipR = P({ x: 312, y: LG_HZ })
+  if (s.dawn) kids.push(<ZStack frame={{ width: 14, height: 14 }} offset={{ x: tipL.x - 7, y: tipL.y - 7 }}>
+    <Circle stroke={{ shapeStyle: ORANGE, strokeStyle: { lineWidth: 2 } }} frame={{ width: 8, height: 8 }} /></ZStack>)
+  else kids.push(<ZStack frame={{ width: 14, height: 14 }} offset={{ x: tipL.x - 7, y: tipL.y - 7 }}>
+    <Circle fill={t >= (s.sunrise || t) ? (s.tomorrow ? GRAY : GREEN) : FUT} frame={{ width: 7.5, height: 7.5 }} /></ZStack>)
+  const rule = (x1: number, y1: number, x2: number, y2: number) =>
+    lgSeg({ x: x1, y: y1 }, { x: x2, y: y2 }, 1, rail === "systemGray4" ? "systemGray3" : rail)
+  const row = (i: number) => s.list[i]
+  for (let i = 0; i < 5; i++) {
+    const p = pos(minOf(s.list[i].date))
+    const q = i === 0 && s.fajrNow ? "cur" : st(i), nm = PRAYERS[i], tmStr = q === "cur" && s.tomorrow ? s.next.time : s.list[i].time
+    const gr = s.grace === i || (i === 0 && s.fajrNow)
+    const d0 = gr ? 12 : 0
+    const dd = dotAt(p, i)
+    if (dd) kids.push(dd)
+    if (gr) {
+      kids.push(<ZStack frame={{ width: 46, height: 46 }} offset={{ x: p.x - 23, y: p.y - 23 }}>
+        <Circle stroke={{ shapeStyle: GREEN, strokeStyle: { lineWidth: 1 } }} opacity={0.35} frame={{ width: 44, height: 44 }} />
+        <Circle stroke={{ shapeStyle: GREEN, strokeStyle: { lineWidth: 2 } }} frame={{ width: 28, height: 28 }} />
+      </ZStack>)
+    }
+    if (i === 0 || i === 4) {
+      // sous le point, droit
+      // le libellé est un peu décalé vers l'extérieur : la lune et le soleil, qui s'éloignent du point le long de
+      // l'arc, ne passent plus dessus
+      kids.push(rule(p.x, p.y + 7, p.x, p.y + 30 + d0))
+      const ly = Math.min(p.y + 38 + d0 - 2, Ho - 30)   // jamais coupé en bas
+      kids.push(i === 0 ? lgLabel(p.x + 6, ly, "end", nm, tmStr, q)
+        : lgLabel(p.x - 6, ly, "start", nm, tmStr, q))
+    } else if (i === 3) {
+      kids.push(rule(tipR.x, tipR.y - 8, tipR.x, hz - 43))
+      kids.push(lgLabel(Wd, hz - 62 - 10 - (gr ? 0 : 0), "end", nm, tmStr, q))
+    } else {
+      // Duhr, Asr : au-dessus de la courbe, le long de la normale
+      const a = pos(minOf(s.list[i].date) - 4), b = pos(minOf(s.list[i].date) + 4)
+      let nx = -(b.y - a.y), ny = b.x - a.x
+      const l = Math.hypot(nx, ny) || 1
+      nx /= l; ny /= l
+      if (nx * (p.x - Wd / 2) + ny * (p.y - hz) < 0) { nx = -nx; ny = -ny }
+      const d = 22 + (gr ? 2 : 0)
+      const side = Math.abs(nx) > 0.8
+      const ax = Math.max(26, Math.min(Wd - 26, p.x + nx * d)), ay = p.y + ny * d
+      kids.push(rule(p.x + nx * 7, p.y + ny * 7, p.x + nx * (d - 5), p.y + ny * (d - 5)))
+      if (side) kids.push(lgLabel(ax, ay - 14, nx > 0 ? "start" : "end", nm, tmStr, q))
+      else kids.push(lgLabel(ax, ny < 0 ? ay - 28 : ay - 2, "middle", nm, tmStr, q))
+    }
+  }
+  // Chourouk : libellé au-dessus de la pointe de gauche, avec son trait
+  kids.push(rule(tipL.x, tipL.y - 8, tipL.x, hz - 43))
+  const srq = s.dawn ? "cur" : s.tomorrow || t >= (s.sunrise || t) ? "past" : "fut"
+  kids.push(lgLabel(0, hz - 62 - 10, "start", "Chourouk", s.sunrise ? hmOf(s.sunrise) : "", srq === "cur" ? "cur" : srq))
+  // durée du jour
+  kids.push(<Text font={12} foregroundStyle={DIM} lineLimit={1} frame={{ width: Wd, alignment: "center" }} offset={{ x: 0, y: hz - 20 }}>
+    {`${Math.floor(day / 60)} h ${String(Math.round(day % 60)).padStart(2, "0")} de jour`}</Text>)
+  return <ZStack frame={{ width: Wd, height: Ho }} alignment="topLeading">{kids}</ZStack>
+}
+
+// Le grand widget tel qu'il est au moment t
+function LargeBody({ s, t, until }: any) {
+  const W = SIZE.width
+  return <VStack
+    alignment="leading" spacing={0}
+    padding={{ top: MARGIN - 0.3, bottom: MARGIN, horizontal: MARGIN }}
+    frame={{ ...SIZE, alignment: "top" }}
+    widgetBackground={sky(s)}
+  >
+    <MediumHeader s={s} W={W} />
+    <Orbit s={s} t={t} until={until} />
+  </VStack>
+}
+
+// Pas du soleil et de la lune : instants à venir (tous les LG_TICK_MIN min, plus chaque prière et chaque fin
+// de « Maintenant »), avec l'état du widget à cet instant. Le soleil ne recouvre jamais un point : il s'arrête
+// à LG_GAP pt avant, saute sur le point à l'heure de la prière, et repart de LG_GAP pt après.
+function lgTicks(data: any, now: Date) {
+  const step = LG_TICK_MIN * 60000, t0 = now.getTime()
+  const end = t0 + (LG_TICKS - 1) * step
+  const set = new Set<number>([t0])
+  for (let k = 1; k < LG_TICKS; k++) set.add(t0 + k * step)
+  for (const day of [0, 1]) {
+    try {
+      const sc = schedule(data, addDays(now, day), true)
+      for (const p of sc.list) {
+        for (const x of [p.date.getTime() + 1000, p.date.getTime() + GRACE_MIN * 60000 + 1000]) if (x > t0 && x <= end) set.add(x)
+      }
+    } catch (e) {}
+  }
+  const times = [...set].sort((a, b) => a - b)
+  const out: any[] = []
+  for (const T of times) {
+    const d = new Date(T)
+    const s = schedule(data, d, true)
+    const g = lgGeo(s)
+    const dots = [0, 1, 2, 3, 4].map(i => g.pos(minOf(s.list[i].date))).concat([g.P({ x: 20, y: LG_HZ })])
+    const mins = [0, 1, 2, 3, 4].map(i => minOf(s.list[i].date)).concat([g.SR])
+    let m = minOf(d)
+    let p = g.pos(m)
+    const gi = s.grace !== null ? s.grace : s.fajrNow ? 0 : null
+    if (gi !== null) { m = minOf(s.list[gi].date); p = g.pos(m) }
+    else {
+      for (let i = 0; i < dots.length; i++) {
+        if (Math.hypot(p.x - dots[i].x, p.y - dots[i].y) < LG_GAP) {
+          const dir = ((m - mins[i] + 720) % 1440 + 1440) % 1440 - 720 <= 0 ? -1 : 1
+          let mm = m
+          for (let n = 0; n < 300 && Math.hypot(g.pos(mm).x - dots[i].x, g.pos(mm).y - dots[i].y) < LG_GAP; n++) mm += dir * 0.5
+          m = mm; p = g.pos(m)
+          break
+        }
+      }
+    }
+    out.push({ at: T, s, x: p.x, y: p.y, look: lgLook(m, g.SR, g.SS), g })
+  }
+  return out
+}
+
+// Les pas du soleil : chacun apparaît à son heure et s'efface à l'heure du pas suivant (le dernier reste)
+function lgSun(ticks: any[]) {
+  return ticks.map((tk: any, i: number) => {
+    const ox = MARGIN, oy = MARGIN - 0.3 + HEADER_H
+    const yFrac = (oy + tk.y) / SIZE.height
+    let layer: any = <Astre look={tk.look} bg={lgBg(skyName(tk.s), yFrac)} />
+    if (ticks[i + 1]) layer = <Hide at={ticks[i + 1].at} w={LG_BOX} h={LG_BOX} layers={LG_MASK}>{layer}</Hide>
+    if (i > 0) layer = <Reveal at={tk.at} w={LG_BOX} h={LG_BOX} bg={undefined} layers={LG_MASK}>{layer}</Reveal>
+    return <ZStack frame={{ width: LG_BOX, height: LG_BOX }} offset={{ x: ox + tk.x - LG_BOX / 2, y: oy + tk.y - LG_BOX / 2 }}>{layer}</ZStack>
+  })
+}
+
 // ───────────── Assemblage ─────────────
 // Phrase lue par VoiceOver
 const spokenTime = (d: Date) => `${d.getHours()} h ${String(d.getMinutes()).padStart(2, "0")}`
@@ -783,7 +1110,7 @@ function spoken(s: any) {
   return `Prochaine prière : ${h.name}${s.tomorrow ? " demain" : ""} à ${spokenTime(h.date)}.`
 }
 // Version actuelle, puis celles des prochaines échéances, révélées pile à l'heure.
-function Stacked({ steps, Body, lock }: any) {
+function Stacked({ steps, Body, lock, extra }: any) {
   const size = SIZE
   // Fond flou : pas de fond plein possible (il cacherait le verre). Chaque version est donc aussi
   // effacée pile à l'échéance suivante, au lieu d'être recouverte.
@@ -793,21 +1120,23 @@ function Stacked({ steps, Body, lock }: any) {
     return <ZStack frame={size} widgetURL={SOURCE_URL} {...a11y}>
       {glassSteps.map((step: any, k: number) => {
         const until = glassSteps[k + 1] ? glassSteps[k + 1].at : null
-        let layer = <ZStack frame={size}><Body s={step.s} t={step.t} /></ZStack>
+        let layer = <ZStack frame={size}><Body s={step.s} t={step.t} until={step.until} /></ZStack>
         if (until != null) layer = <Hide at={until} w={size.width} h={size.height}>{layer}</Hide>
         if (k > 0) layer = <Reveal at={step.at} w={size.width} h={size.height} bg={undefined}>{layer}</Reveal>
         return layer
       })}
+      {extra}
     </ZStack>
   }
   // VoiceOver lit une seule phrase claire, au lieu des morceaux de texte et des icônes
   const a11y: any = { accessibilityElement: { children: "ignore" }, accessibilityLabel: spoken(steps[0].s) }
   return <ZStack frame={size} widgetBackground={lock ? undefined : sky(steps[0].s)} widgetURL={SOURCE_URL} {...a11y}>
-    <Body s={steps[0].s} t={steps[0].t} />
+    <Body s={steps[0].s} t={steps[0].t} until={steps[0].until} />
     {steps.slice(1).map((step: any) =>
       <Reveal at={step.at} w={size.width} h={size.height} bg={lock ? "#000000" : sky(step.s)}>
-        <Body s={step.s} t={step.t} />
+        <Body s={step.s} t={step.t} until={step.until} />
       </Reveal>)}
+    {extra}
   </ZStack>
 }
 
@@ -861,6 +1190,7 @@ export function widgetPreview(family: string, size: { width: number, height: num
   GLASS = false
   IN_APP = true
   SIZE = size
+  LG_FAJR = family === "systemLarge"
   SHIFT = Date.now() - time.getTime()
   const data = readData()
   if (!data || !covers(data, time)) {
@@ -873,6 +1203,13 @@ export function widgetPreview(family: string, size: { width: number, height: num
   if (family === "accessoryInline") return InlineView({ s })
   if (family === "accessoryRectangular") return <ZStack frame={size}>{RectBody({ s })}</ZStack>
   if (family === "accessoryCircular") return <ZStack frame={size}>{CircleBody({ s })}</ZStack>
+  if (family === "systemLarge") {
+    const tk = lgTicks(data, time)[0]
+    return <ZStack frame={size} background={sky(s)} alignment="topLeading" clipShape={{ type: "rect", cornerRadius: 22, style: "continuous" }}>
+      {LargeBody({ s, t: time, until: time.getTime() + LG_HORIZON })}
+      <ZStack frame={size} alignment="topLeading">{lgSun([tk])}</ZStack>
+    </ZStack>
+  }
   const body = family === "systemSmall" ? SmallBody({ s, t: time }) : MediumBody({ s, t: time })
   return <ZStack frame={size} background={sky(s)} clipShape={{ type: "rect", cornerRadius: 22, style: "continuous" }}>{body}</ZStack>
 }
@@ -906,6 +1243,7 @@ function run() {
       ? "Horaires à mettre à jour : ouvre le script dans Scripting."
       : "Ouvre le script dans Scripting une fois : il télécharge les horaires.")
     const f = Widget.family
+    LG_FAJR = f === "systemLarge"
     const lockFamily = f === "accessoryInline" || f === "accessoryRectangular" || f === "accessoryCircular"
     // écran verrouillé : sans « Maintenant »
     const withGrace = !lockFamily
@@ -913,7 +1251,7 @@ function run() {
     // chacune apparaît pile à son heure, sans attendre qu'iOS rafraîchisse le widget
     const steps: any[] = [{ s: schedule(data, now, withGrace), t: now }]
     // moyen widget et écran verrouillé : une étape de moins, pour qu'iOS accepte de les afficher dès l'ajout
-    const maxSteps = f === "systemSmall" ? MAX_STEPS : MAX_STEPS - 1
+    const maxSteps = f === "systemSmall" ? MAX_STEPS : f === "systemLarge" ? LG_STEPS : MAX_STEPS - 1
     for (let k = 1; k < maxSteps; k++) {
       try {
         const at = steps[k - 1].s.change.getTime()
@@ -922,13 +1260,24 @@ function run() {
       } catch (e) { break }
     }
     const s = steps[0].s
+    // grand widget : durée de validité de chaque version, et pas du soleil (les morceaux du trait à venir
+    // ne sont préparés que pour cette durée ; ensuite iOS rafraîchit)
+    let ticks: any[] = []
+    if (f === "systemLarge") {
+      steps.forEach((st: any, k: number) => { st.until = Math.min(steps[k + 1] ? steps[k + 1].at : Infinity, st.t.getTime() + LG_HORIZON) })
+      ticks = lgTicks(data, now)
+    }
+    const sunLayer = f === "systemLarge" ? <ZStack frame={SIZE} alignment="topLeading">{lgSun(ticks)}</ZStack> : null
     const view = f === "accessoryInline" ? <InlineView s={s} />
       : f === "accessoryRectangular" ? <Stacked steps={steps} Body={RectBody} lock />
       : f === "accessoryCircular" ? <Stacked steps={steps} Body={CircleBody} lock />
       : f === "systemSmall" ? <Stacked steps={steps} Body={SmallBody} />
+      : f === "systemLarge" ? <Stacked steps={steps} Body={LargeBody} extra={sunLayer} />
       : <Stacked steps={steps} Body={MediumBody} />
     // rafraîchissement demandé au prochain changement ; s'il tarde, les versions d'avance prennent le relais
-    Widget.present(view, { policy: "after", date: new Date(rt(s.change.getTime())) })
+    // grand widget : on redemande aussi un dessin quand les pas du soleil préparés d'avance sont épuisés
+    const nextDraw = f === "systemLarge" && ticks.length > 1 ? Math.min(s.change.getTime(), ticks[ticks.length - 1].at) : s.change.getTime()
+    Widget.present(view, { policy: "after", date: new Date(rt(f === "systemLarge" ? Math.max(nextDraw, now.getTime() + 60000) : nextDraw)) })
   } catch (e: any) {
     // sans horaires : nouvel essai dans 15 minutes
     Widget.present(<ErrorView message={String(e && e.message || e)} />, { policy: "after", date: new Date(Date.now() + 15 * 60000) })
